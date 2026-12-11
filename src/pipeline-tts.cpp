@@ -459,9 +459,9 @@ static bool lm_batched_graph_build(PipelineTTS * pt, MaskgitBatchedCtx * ctx, in
     ggml_set_name(logits, "audio_logits");
 
     // Audio truncation: with T_audio > 0 the decoder only reads the audio
-    // window on cond row 0 (range [S - T_audio, S)) and uncond row 1 (range
-    // [0, T_audio)). Cutting these views before set_output shrinks the
-    // GPU->CPU transfer to 2 * V * K * T_audio floats. Math is identical.
+    // window on cond row 0 (range [S - T_audio, S)) and uncond row 1 when
+    // present (range [0, T_audio)). Cutting these views before set_output
+    // shrinks the GPU->CPU transfer to B' * V * K * T_audio floats. Math is identical.
     struct ggml_tensor * cond_audio   = nullptr;
     struct ggml_tensor * uncond_audio = nullptr;
     if (T_audio > 0) {
@@ -472,12 +472,14 @@ static bool lm_batched_graph_build(PipelineTTS * pt, MaskgitBatchedCtx * ctx, in
         ggml_set_name(cond_audio, "cond_audio_logits");
         ggml_set_output(cond_audio);
 
-        size_t               uncond_offset = (size_t) 0 * logits->nb[2] + (size_t) 1 * logits->nb[3];
-        struct ggml_tensor * uncond_view =
-            ggml_view_4d(gctx, logits, V, K, T_audio, 1, logits->nb[1], logits->nb[2], logits->nb[3], uncond_offset);
-        uncond_audio = ggml_cont(gctx, uncond_view);
-        ggml_set_name(uncond_audio, "uncond_audio_logits");
-        ggml_set_output(uncond_audio);
+        if (B_prime > 1) {
+            size_t               uncond_offset = (size_t) 0 * logits->nb[2] + (size_t) 1 * logits->nb[3];
+            struct ggml_tensor * uncond_view   = ggml_view_4d(
+                gctx, logits, V, K, T_audio, 1, logits->nb[1], logits->nb[2], logits->nb[3], uncond_offset);
+            uncond_audio = ggml_cont(gctx, uncond_view);
+            ggml_set_name(uncond_audio, "uncond_audio_logits");
+            ggml_set_output(uncond_audio);
+        }
     } else {
         ggml_set_output(logits);
     }
@@ -485,7 +487,9 @@ static bool lm_batched_graph_build(PipelineTTS * pt, MaskgitBatchedCtx * ctx, in
     struct ggml_cgraph * graph = ggml_new_graph_custom(gctx, n_max_nodes, false);
     if (T_audio > 0) {
         ggml_build_forward_expand(graph, cond_audio);
-        ggml_build_forward_expand(graph, uncond_audio);
+        if (uncond_audio) {
+            ggml_build_forward_expand(graph, uncond_audio);
+        }
     } else {
         ggml_build_forward_expand(graph, logits);
     }
@@ -516,6 +520,7 @@ static bool lm_batched_graph_build(PipelineTTS * pt, MaskgitBatchedCtx * ctx, in
         if (ctx->lm_attn) {
             ggml_backend_tensor_set(ctx->lm_attn, ctx->attn_f16.data(), 0,
                                     (size_t) B_prime * (size_t) S * (size_t) S * sizeof(uint16_t));
+            ctx->attn_dirty = false;
         }
     }
     ctx->lm_built = true;
@@ -630,8 +635,13 @@ std::vector<float> pipeline_tts_llm_forward_batched(PipelineTTS *       pt,
         if (ctx->lm_attn) {
             ggml_backend_tensor_set(ctx->lm_attn, ctx->attn_f16.data(), 0,
                                     (size_t) B_prime * (size_t) S * (size_t) S * sizeof(uint16_t));
+            ctx->attn_dirty = false;
         }
+    } else if (ctx->attn_dirty && ctx->lm_attn) {
+        ggml_backend_tensor_set(ctx->lm_attn, ctx->attn_f16.data(), 0,
+                                (size_t) B_prime * (size_t) S * (size_t) S * sizeof(uint16_t));
     }
+    ctx->attn_dirty = false;
 
     // The graph and its allocation persist across MaskGIT steps.
     enum ggml_status st = static_graph_compute(&ctx->lm_graph, pt->backend, pt->sched, ctx->lm_gf);
@@ -643,9 +653,11 @@ std::vector<float> pipeline_tts_llm_forward_batched(PipelineTTS *       pt,
     std::vector<float> out;
     if (T_audio > 0) {
         const size_t per_audio = (size_t) V * (size_t) K * (size_t) T_audio;
-        out.resize(2 * per_audio);
+        out.resize((size_t) B_prime * per_audio);
         ggml_backend_tensor_get(ctx->lm_cond_audio, out.data(), 0, per_audio * sizeof(float));
-        ggml_backend_tensor_get(ctx->lm_uncond_audio, out.data() + per_audio, 0, per_audio * sizeof(float));
+        if (B_prime > 1 && ctx->lm_uncond_audio) {
+            ggml_backend_tensor_get(ctx->lm_uncond_audio, out.data() + per_audio, 0, per_audio * sizeof(float));
+        }
     } else {
         const size_t n = ggml_nelements(ctx->lm_logits);
         out.resize(n);
@@ -708,9 +720,11 @@ std::vector<int32_t> pipeline_tts_generate(PipelineTTS *         pt,
         debug_init(&dbg, dump_dir);
         int             ids_shape[1] = { prompt.c_len };
         const int32_t * cond_row     = prompt.input_ids.data();
-        const int32_t * uncond_row   = prompt.input_ids.data() + (size_t) prompt.K * (size_t) prompt.c_len;
         debug_dump_i32_as_f32(&dbg, "prompt-cond-ids", cond_row, ids_shape, 1);
-        debug_dump_i32_as_f32(&dbg, "prompt-uncond-ids", uncond_row, ids_shape, 1);
+        if (prompt.B_prime > 1) {
+            const int32_t * uncond_row = prompt.input_ids.data() + (size_t) prompt.K * (size_t) prompt.c_len;
+            debug_dump_i32_as_f32(&dbg, "prompt-uncond-ids", uncond_row, ids_shape, 1);
+        }
     }
 
     ov_log(OV_LOG_INFO, "[TTS] Prompt: B'=%d K=%d S=%d c_len=%d u_len=%d", prompt.B_prime, prompt.K, prompt.S_max,
@@ -808,7 +822,11 @@ static std::vector<float> tts_synthesize_one_chunk(PipelineTTS *         pt,
     const double audio_sec =
         pc->sample_rate > 0 ? (double) T * (double) pc->hop_length / (double) pc->sample_rate : 0.0;
     const double rtf = audio_sec > 0.0 ? (total_ms / 1000.0) / audio_sec : 0.0;
-    ov_log(OV_LOG_INFO, "[Perf] Generate %.1f ms (MaskGIT, %d steps)", gen_ms, mg_cfg.num_step);
+    if (pt->lm.prefix_blocking) {
+        ov_log(OV_LOG_INFO, "[Perf] Generate %.1f ms (Reverb, %d+2 steps)", gen_ms, reverb_effective_steps(mg_cfg.num_step));
+    } else {
+        ov_log(OV_LOG_INFO, "[Perf] Generate %.1f ms (MaskGIT, %d steps)", gen_ms, mg_cfg.num_step);
+    }
     ov_log(OV_LOG_INFO, "[Perf] CodecDecode %.1f ms", codec_ms);
     ov_log(OV_LOG_INFO, "[Perf] Total %.1f ms (T=%d, audio %.2f s, RTF %.3f)", total_ms, T, audio_sec, rtf);
     return audio;

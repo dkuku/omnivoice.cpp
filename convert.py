@@ -8,6 +8,7 @@
 # omnivoice-base-F32.gguf       Qwen3 0.6B + audio_embeddings + audio_heads + tokenizer
 # omnivoice-tokenizer-F32.gguf  HuBERT + DAC encoder/decoder + RVQ + fc/fc2
 
+import argparse
 import json
 import os
 import struct
@@ -148,6 +149,9 @@ def convert_base(ckpt_dir, output_path):
     w.add_layer_norm_rms_eps(llm_cfg["rms_norm_eps"])
     w.add_rope_freq_base(float(llm_cfg["rope_parameters"]["rope_theta"]))
     w.add_bool("omnivoice.tie_word_embeddings", bool(llm_cfg.get("tie_word_embeddings", False)))
+    reverb_cfg = cfg.get("reverb") or {}
+    if reverb_cfg.get("prefix_blocking", {}).get("enabled", False):
+        w.add_bool("omnivoice.prefix_blocking", True)
 
     # audio IO (LLM-side custom)
     w.add_uint32("omnivoice.num_audio_codebook", cfg["num_audio_codebook"])
@@ -177,9 +181,35 @@ def convert_base(ckpt_dir, output_path):
     meta, hdr_size = read_sf_header(sf_path)
     n_tensors, n_bytes = 0, 0
     n_skip = 0
+    has_factorized = ("llm.embed_tokens.table.weight" in meta and "llm.embed_tokens.project.weight" in meta)
+    if has_factorized:
+        tbl = read_sf_tensor(sf_path, hdr_size, meta["llm.embed_tokens.table.weight"])
+        proj = read_sf_tensor(sf_path, hdr_size, meta["llm.embed_tokens.project.weight"])
+        folded = (tbl @ proj.T)
+        src_dt = meta["llm.embed_tokens.table.weight"]["dtype"]
+        folded = folded.astype(np.float16 if src_dt == "F16" else np.float32, copy=False)
+        w.add_tensor("llm.embed_tokens.weight", folded)
+        n_tensors += 1
+        n_bytes += folded.nbytes
     for name in sorted(meta.keys()):
         if is_skip_base_tensor(name):
             n_skip += 1
+            continue
+        if has_factorized and name in ("llm.embed_tokens.table.weight", "llm.embed_tokens.project.weight"):
+            n_skip += 1
+            continue
+        if reverb_cfg and name == "audio_heads.weight":
+            # centering each codebook's head rows leaves softmax unchanged and keeps logits well-scaled
+            h = read_sf_tensor(sf_path, hdr_size, meta[name])
+            k_cb = cfg["num_audio_codebook"]
+            v_cb = cfg["audio_vocab_size"]
+            h = h.reshape(k_cb, v_cb, -1)
+            h = (h - h.mean(axis=1, keepdims=True)).reshape(k_cb * v_cb, -1)
+            src_dt = meta[name]["dtype"]
+            h = h.astype(np.float16 if src_dt == "F16" else np.float32, copy=False)
+            w.add_tensor(name, h)
+            n_tensors += 1
+            n_bytes += h.nbytes
             continue
         nb = add_tensor_passthrough(w, name, sf_path, hdr_size, meta[name])
         n_tensors += 1
@@ -227,6 +257,8 @@ def fold_pos_conv_weight_norm(meta, hdr_size, sf_path):
 def convert_tokenizer(ckpt_dir, output_path):
     tag = "TOK"
     audio_dir = os.path.join(ckpt_dir, "audio_tokenizer")
+    if not os.path.isdir(audio_dir) and os.path.isfile(os.path.join(ckpt_dir, "model.safetensors")):
+        audio_dir = ckpt_dir
     cfg_path = os.path.join(audio_dir, "config.json")
     sf_path = os.path.join(audio_dir, "model.safetensors")
 
@@ -304,6 +336,24 @@ def convert_tokenizer(ckpt_dir, output_path):
     log(tag, "wrote %.0f MB -> %s" % (out_mb, output_path))
 
 def main():
+    ap = argparse.ArgumentParser(description="Convert OmniVoice / Reverb-TTS checkpoints to GGUF")
+    ap.add_argument("--base-dir", default=None, help="Directory with config.json, model.safetensors, tokenizer.json")
+    ap.add_argument("--base-out", default=None, help="Output path for base LM GGUF")
+    ap.add_argument("--tok-dir", default=None, help="Directory with audio_tokenizer (or directly containing config.json + model.safetensors)")
+    ap.add_argument("--tok-out", default=None, help="Output path for audio tokenizer GGUF")
+    args = ap.parse_args()
+
+    if args.base_dir or args.tok_dir:
+        if args.base_dir:
+            out = args.base_out or os.path.join(OUTPUT_DIR, "omnivoice-base-F32.gguf")
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            convert_base(args.base_dir, out)
+        if args.tok_dir:
+            out = args.tok_out or os.path.join(OUTPUT_DIR, "omnivoice-tokenizer-F32.gguf")
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            convert_tokenizer(args.tok_dir, out)
+        return
+
     if not os.path.isdir(CHECKPOINT_DIR):
         log("GGUF", "checkpoints/OmniVoice not found, run checkpoints.sh first")
         sys.exit(1)

@@ -127,6 +127,247 @@ static void maskgit_gumbel_inplace(float * x, int n, float temperature, int64_t 
     ctr_lo += 1;
 }
 
+// Effective main-pass count for Reverb-TTS: maps the OmniVoice default (32) to
+// Reverb's tuned default (8) without changing the ov_tts_params C ABI.
+static int reverb_effective_steps(int num_step) {
+    if (num_step <= 0) {
+        return 1;
+    }
+    return (num_step == 32) ? 8 : num_step;
+}
+
+// Reverb-TTS sampler: prefix-blocked non-causal Qwen3 student (no CFG, B'=1).
+// `steps` main passes decide codebooks 0-1 with remasking, then up to 2 polish
+// passes (with +polish_bias on reference audio keys) decide codebooks 2-3 and
+// 4-7. Per the Reverb-TTS reference, class_temperature and dump_dir are unused.
+static std::vector<int32_t> maskgit_generate_reverb(PipelineTTS *         pt,
+                                                    PromptTTS *           prompt,
+                                                    const MaskgitConfig & cfg,
+                                                    int                   T,
+                                                    uint32_t *            ctr_lo_inout = nullptr) {
+    const int K         = prompt->K;
+    const int S         = prompt->S_max;
+    const int P         = S - T;
+    const int V         = pt->lm.audio_vocab_size;
+    const int mask_id   = pt->lm.audio_mask_id;
+    const int ref_start = prompt->ref_start;
+    const int ref_end   = prompt->ref_start + prompt->ref_len;
+    if (T <= 0 || K != 8 || S <= 0 || T > S || V < 2 || mask_id != V - 1) {
+        return {};
+    }
+
+    const int   steps           = reverb_effective_steps(cfg.num_step);
+    const float remask_ratio    = 0.25f;
+    const float polish_bias     = 1.0f;
+    const float polish_guidance = 0.5f;
+
+    std::vector<int32_t> tokens((size_t) K * (size_t) T, mask_id);
+    std::vector<float>   timesteps = maskgit_timesteps(steps, cfg.t_shift);
+    uint32_t             ctr_lo    = (ctr_lo_inout != nullptr) ? *ctr_lo_inout : 0;
+
+    fprintf(stderr,
+            "[Reverb] Start: T=%d P=%d ref=[%d,%d) K=%d steps=%d t_shift=%.3f pos_t=%.2f\n",
+            T, P, ref_start, ref_end, K, steps, (double) cfg.t_shift, (double) cfg.position_temperature);
+
+    // Build prefix-blocked F16 masks: plain for main passes, +polish_bias on reference keys for polish passes.
+    const uint16_t        f16_zero = ggml_fp32_to_fp16(0.0f);
+    const uint16_t        f16_ninf = ggml_fp32_to_fp16(-INFINITY);
+    const uint16_t        f16_bias = ggml_fp32_to_fp16(polish_bias);
+    std::vector<uint16_t> plain_mask((size_t) S * (size_t) S, f16_zero);
+    for (int sq = 0; sq < P; sq++) {
+        for (int skv = P; skv < S; skv++) {
+            plain_mask[(size_t) sq * (size_t) S + (size_t) skv] = f16_ninf;
+        }
+    }
+    std::vector<uint16_t> polish_mask = plain_mask;
+    if (prompt->ref_len > 0) {
+        for (int sq = P; sq < S; sq++) {
+            for (int skv = ref_start; skv < ref_end; skv++) {
+                polish_mask[(size_t) sq * (size_t) S + (size_t) skv] = f16_bias;
+            }
+        }
+    }
+
+    MaskgitBatchedCtx batched_ctx;
+    pipeline_tts_llm_batched_ctx_init(&batched_ctx, prompt->audio_mask.data(), prompt->attention_mask.data(), 1, S);
+    batched_ctx.attn_f16   = std::move(plain_mask);
+    batched_ctx.attn_dirty = true;
+
+    auto write_tokens_to_prompt = [&]() {
+        for (int k = 0; k < K; k++) {
+            for (int t = 0; t < T; t++) {
+                prompt->input_ids[(size_t) k * (size_t) S + (size_t) (P + t)] = tokens[(size_t) k * (size_t) T + t];
+            }
+        }
+    };
+
+    auto run_log_probs = [&](int k_start, int k_end, std::vector<float> & lp_out) -> bool {
+        write_tokens_to_prompt();
+        std::vector<float> logits = pipeline_tts_llm_forward_batched(pt, prompt->input_ids.data(), &batched_ctx, K, T);
+        const size_t       expect = (size_t) V * (size_t) K * (size_t) T;
+        if (logits.size() != expect) {
+            fprintf(stderr, "[Reverb] FATAL: forward returned %zu f32 (expected %zu)\n", logits.size(), expect);
+            return false;
+        }
+        const int nk = k_end - k_start;
+        lp_out.resize((size_t) nk * (size_t) T * (size_t) V);
+        for (int k = k_start; k < k_end; k++) {
+            for (int t = 0; t < T; t++) {
+                const float * src = logits.data() + ((size_t) t * K + k) * V;
+                float *       dst = lp_out.data() + ((size_t) (k - k_start) * T + t) * V;
+                std::copy(src, src + V, dst);
+                maskgit_log_softmax_inplace(dst, V);
+                dst[mask_id] = -INFINITY;
+            }
+        }
+        return true;
+    };
+
+    // Main passes: unmask codebooks 0-1 with remasking.
+    const int n_slots = 2 * T;
+    for (int step = 0; step < steps; step++) {
+        std::vector<float> lp;
+        if (!run_log_probs(0, 2, lp)) {
+            pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+            return {};
+        }
+
+        std::vector<float>   conf(n_slots);
+        std::vector<int32_t> pred(n_slots);
+        std::vector<float>   held_lp(n_slots, INFINITY);
+        int                  n_masked   = 0;
+        int                  n_revealed = 0;
+        for (int k = 0; k < 2; k++) {
+            for (int t = 0; t < T; t++) {
+                const float * row    = lp.data() + ((size_t) k * T + t) * V;
+                int           best_v = 0;
+                float         best_p = row[0];
+                for (int v = 1; v < mask_id; v++) {
+                    if (row[v] > best_p) {
+                        best_p = row[v];
+                        best_v = v;
+                    }
+                }
+                const int s    = k * T + t;
+                conf[s]        = best_p - (float) k * cfg.layer_penalty_factor;
+                pred[s]        = best_v;
+                const int held = tokens[(size_t) k * T + t];
+                if (held == mask_id) {
+                    n_masked++;
+                } else {
+                    n_revealed++;
+                    held_lp[s] = row[held];
+                }
+            }
+        }
+
+        if (cfg.position_temperature > 0.0f) {
+            maskgit_gumbel_inplace(conf.data(), n_slots, cfg.position_temperature, (int64_t) cfg.seed, ctr_lo);
+        }
+
+        const bool last  = (step == steps - 1);
+        const int  quota = (int) std::ceil((double) n_slots * (double) (timesteps[step + 1] - timesteps[step]));
+        const int  k_sel = last ? n_masked : std::min(n_masked, quota);
+
+        std::vector<std::pair<float, int>> masked_scores;
+        masked_scores.reserve(n_masked);
+        for (int k = 0; k < 2; k++) {
+            for (int t = 0; t < T; t++) {
+                if (tokens[(size_t) k * T + t] == mask_id) {
+                    masked_scores.push_back({ conf[k * T + t], k * T + t });
+                }
+            }
+        }
+        std::stable_sort(masked_scores.begin(), masked_scores.end(),
+                         [](const auto & a, const auto & b) { return a.first > b.first; });
+
+        std::vector<int32_t> updated(n_slots);
+        for (int k = 0; k < 2; k++) {
+            for (int t = 0; t < T; t++) {
+                updated[k * T + t] = tokens[(size_t) k * T + t];
+            }
+        }
+        for (int i = 0; i < k_sel && i < (int) masked_scores.size(); i++) {
+            const int s = masked_scores[i].second;
+            updated[s]  = pred[s];
+        }
+
+        if (!last && n_revealed > 0) {
+            const int n_remask = std::min((int) std::lround((double) remask_ratio * k_sel), n_revealed);
+            if (n_remask > 0) {
+                std::vector<std::pair<float, int>> rev;
+                rev.reserve(n_revealed);
+                for (int s = 0; s < n_slots; s++) {
+                    if (std::isfinite(held_lp[s])) {
+                        rev.push_back({ held_lp[s], s });
+                    }
+                }
+                std::stable_sort(rev.begin(), rev.end(),
+                                 [](const auto & a, const auto & b) { return a.first < b.first; });
+                for (int i = 0; i < n_remask && i < (int) rev.size(); i++) {
+                    updated[rev[i].second] = mask_id;
+                }
+            }
+        }
+
+        for (int k = 0; k < 2; k++) {
+            for (int t = 0; t < T; t++) {
+                tokens[(size_t) k * T + t] = updated[k * T + t];
+            }
+        }
+    }
+
+    // Polish passes (codebooks 2-3, then 4-7 with guidance) using +polish_bias on reference frames.
+    batched_ctx.attn_f16   = std::move(polish_mask);
+    batched_ctx.attn_dirty = true;
+
+    std::vector<float> first_lp;
+    if (!run_log_probs(2, 8, first_lp)) {
+        pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+        return {};
+    }
+    for (int k = 2; k < 4; k++) {
+        for (int t = 0; t < T; t++) {
+            const float * row = first_lp.data() + ((size_t) (k - 2) * T + t) * V;
+            int           bv  = 0;
+            for (int v = 1; v < mask_id; v++) {
+                if (row[v] > row[bv]) {
+                    bv = v;
+                }
+            }
+            tokens[(size_t) k * T + t] = bv;
+        }
+    }
+
+    std::vector<float> second_lp;
+    if (!run_log_probs(4, 8, second_lp)) {
+        pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+        return {};
+    }
+    for (int k = 4; k < 8; k++) {
+        for (int t = 0; t < T; t++) {
+            const float * s_row = second_lp.data() + ((size_t) (k - 4) * T + t) * V;
+            const float * f_row = first_lp.data() + ((size_t) (k - 2) * T + t) * V;
+            int           bv    = 0;
+            float         bs    = s_row[0] + polish_guidance * (s_row[0] - f_row[0]);
+            for (int v = 1; v < mask_id; v++) {
+                const float sc = s_row[v] + polish_guidance * (s_row[v] - f_row[v]);
+                if (sc > bs) {
+                    bs = sc;
+                    bv = v;
+                }
+            }
+            tokens[(size_t) k * T + t] = bv;
+        }
+    }
+
+    pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+    if (ctr_lo_inout != nullptr) {
+        *ctr_lo_inout = ctr_lo;
+    }
+    return tokens;
+}
+
 // Run the iterative decoder. Returns flat audio_tokens of size K * T (k slow,
 // t fast). The prompt input_ids buffer is mutated in place during decoding.
 // ctr_lo_inout, when non-NULL, threads the Philox counter across successive
@@ -138,6 +379,9 @@ static std::vector<int32_t> maskgit_generate(PipelineTTS *         pt,
                                              int                   T,
                                              const char *          dump_dir     = nullptr,
                                              uint32_t *            ctr_lo_inout = nullptr) {
+    if (pt->lm.prefix_blocking) {
+        return maskgit_generate_reverb(pt, prompt, cfg, T, ctr_lo_inout);
+    }
     const int K       = prompt->K;
     const int B_prime = prompt->B_prime;
     const int S       = prompt->S_max;

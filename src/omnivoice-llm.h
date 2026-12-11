@@ -41,10 +41,11 @@ struct OmniVoiceLM {
     struct ggml_tensor * audio_heads;       // [H, num_audio_codebook * audio_vocab_size], not tied
 
     // Audio config (read from GGUF KV)
-    int num_audio_codebook;                               // 8
-    int audio_vocab_size;                                 // 1025
-    int audio_mask_id;                                    // 1024
-    int codebook_layer_offsets[OMNIVOICE_MAX_CODEBOOKS];  // k * audio_vocab_size
+    int  num_audio_codebook;                               // 8
+    int  audio_vocab_size;                                 // 1025
+    int  audio_mask_id;                                    // 1024
+    int  codebook_layer_offsets[OMNIVOICE_MAX_CODEBOOKS];  // k * audio_vocab_size
+    bool prefix_blocking;                                  // true for Reverb-TTS distilled checkpoints
 };
 
 // Load OmniVoiceLM weights from an already opened GGUF.
@@ -75,6 +76,7 @@ static bool omnivoice_lm_load(OmniVoiceLM * m, const GGUFModel & gf, WeightCtx *
     m->num_audio_codebook = (int) num_codebook;
     m->audio_vocab_size   = (int) gf_get_u32(gf, "omnivoice.audio_vocab_size");
     m->audio_mask_id      = (int) gf_get_u32(gf, "omnivoice.audio_mask_id");
+    m->prefix_blocking    = gf_get_bool(gf, "omnivoice.prefix_blocking");
 
     if (num_codebook == 0 || num_codebook > (uint32_t) OMNIVOICE_MAX_CODEBOOKS) {
         fprintf(stderr, "[LM-Load] FATAL: invalid num_audio_codebook=%u (max %d)\n", num_codebook,
@@ -98,7 +100,8 @@ static bool omnivoice_lm_load(OmniVoiceLM * m, const GGUFModel & gf, WeightCtx *
     fprintf(stderr, "[LM-Load] Loaded: %dL H=%d FFN=%d Nh=%d Nkv=%d D=%d theta=%.0f eps=%.0e", m->cfg.n_layers,
             m->cfg.hidden_size, m->cfg.intermediate_size, m->cfg.n_heads, m->cfg.n_kv_heads, m->cfg.head_dim,
             (double) m->cfg.rope_theta, (double) m->cfg.rms_norm_eps);
-    fprintf(stderr, " | audio: K=%d V=%d mask_id=%d\n", m->num_audio_codebook, m->audio_vocab_size, m->audio_mask_id);
+    fprintf(stderr, " | audio: K=%d V=%d mask_id=%d prefix_blocking=%d\n", m->num_audio_codebook,
+            m->audio_vocab_size, m->audio_mask_id, (int) m->prefix_blocking);
 
     for (int i = 0; i < m->cfg.n_layers; i++) {
         char prefix[64];

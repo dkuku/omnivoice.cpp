@@ -5,7 +5,7 @@
 // reference iterative decoder.
 //
 // Output layout :
-//   input_ids       [B', K, S_max] int32   B' = 2*B (cond rows then uncond)
+//   input_ids       [B', K, S_max] int32   B' = 2*B (cond + uncond) or B (prefix_blocking)
 //   audio_mask      [B', S_max]    int32   0 / 1
 //   attention_mask  [B', S_max, S_max] int32   0 / 1
 //
@@ -24,11 +24,13 @@
 
 struct PromptTTS {
     int B;                                // logical batch size (always 1 in this version)
-    int B_prime;                          // 2 * B
+    int B_prime;                          // 2 * B (OmniVoice CFG) or B (Reverb-TTS prefix_blocking)
     int K;                                // num_audio_codebook
     int S_max;                            // padded sequence length (= c_len for B=1)
     int c_len;                            // cond effective length
     int u_len;                            // uncond effective length (= num_target_tokens)
+    int ref_start;                        // start index of reference audio tokens in cond row
+    int ref_len;                          // number of reference audio frames in cond row
 
     std::vector<int32_t> input_ids;       // [B', K, S_max]
     std::vector<int32_t> audio_mask;      // [B', S_max]
@@ -233,7 +235,7 @@ static bool prompt_tts_build(PromptTTS *          out,
     }
     *out         = {};
     out->B       = 1;
-    out->B_prime = 2;
+    out->B_prime = lm->prefix_blocking ? 1 : 2;
     out->K       = lm->num_audio_codebook;
 
     std::string style_text;
@@ -296,6 +298,8 @@ static bool prompt_tts_build(PromptTTS *          out,
     // mask_id since the assign initialised the buffer to mask_id everywhere.
     const int ref_start   = N1 + N2;
     const int audio_start = ref_start;  // audio_mask covers ref + target
+    out->ref_start        = ref_start;
+    out->ref_len          = Sref;
     if (Sref > 0) {
         for (int k = 0; k < K; k++) {
             for (int t = 0; t < Sref; t++) {
@@ -309,17 +313,6 @@ static bool prompt_tts_build(PromptTTS *          out,
         out->audio_mask[(size_t) 0 * (size_t) c_len + (size_t) s] = 1;
     }
 
-    // Uncond row holds only the trailing target window (Stgt mask slots),
-    // mirroring the reference batch_input_ids[B+i, :, :u_len] = input_ids[..., -u_len:].
-    for (int k = 0; k < K; k++) {
-        for (int s = 0; s < u_len; s++) {
-            uncond_at(k, s) = cond_at(k, c_len - Stgt + s);
-        }
-    }
-    for (int s = 0; s < u_len; s++) {
-        out->audio_mask[(size_t) 1 * (size_t) c_len + (size_t) s] = 1;
-    }
-
     auto attn_at = [&](int b, int sq, int skv) -> int32_t & {
         return out->attention_mask[((size_t) b * (size_t) c_len + (size_t) sq) * (size_t) c_len + (size_t) skv];
     };
@@ -331,15 +324,28 @@ static bool prompt_tts_build(PromptTTS *          out,
         }
     }
 
-    // Uncond row: full bidirectional inside the u_len target window, diagonal
-    // pads on the trailing positions [u_len, c_len).
-    for (int sq = 0; sq < u_len; sq++) {
-        for (int skv = 0; skv < u_len; skv++) {
-            attn_at(1, sq, skv) = 1;
+    if (out->B_prime > 1) {
+        // Uncond row holds only the trailing target window (Stgt mask slots),
+        // mirroring the reference batch_input_ids[B+i, :, :u_len] = input_ids[..., -u_len:].
+        for (int k = 0; k < K; k++) {
+            for (int s = 0; s < u_len; s++) {
+                uncond_at(k, s) = cond_at(k, c_len - Stgt + s);
+            }
         }
-    }
-    for (int sq = u_len; sq < c_len; sq++) {
-        attn_at(1, sq, sq) = 1;
+        for (int s = 0; s < u_len; s++) {
+            out->audio_mask[(size_t) 1 * (size_t) c_len + (size_t) s] = 1;
+        }
+
+        // Uncond row: full bidirectional inside the u_len target window, diagonal
+        // pads on the trailing positions [u_len, c_len).
+        for (int sq = 0; sq < u_len; sq++) {
+            for (int skv = 0; skv < u_len; skv++) {
+                attn_at(1, sq, skv) = 1;
+            }
+        }
+        for (int sq = u_len; sq < c_len; sq++) {
+            attn_at(1, sq, sq) = 1;
+        }
     }
 
     fprintf(stderr, "[Prompt] Built: B'=%d K=%d S=%d N1=%d N2=%d Sref=%d Stgt=%d c_len=%d u_len=%d denoise=%d\n",

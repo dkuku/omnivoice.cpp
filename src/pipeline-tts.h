@@ -85,6 +85,7 @@ struct MaskgitBatchedCtx {
     std::vector<int32_t>  positions;   // [S]
     std::vector<uint16_t> attn_f16;    // [B', S, S], empty when no mask
     bool                  has_attn_mask;
+    bool                  attn_dirty = false;
 
     const int32_t * audio_mask_raw;
     const int32_t * attn_mask_raw;
@@ -132,7 +133,7 @@ void pipeline_tts_llm_batched_ctx_init(MaskgitBatchedCtx * ctx,
 //            [cond_audio | uncond_audio], each [V, K, T_audio]. cond row
 //            takes positions [S - T_audio, S), uncond row takes [0, T_audio).
 //            Avoids transferring ~5.6x more data on the GPU->CPU bus.
-// Output     either [B', V, K, S] (T_audio == 0) or 2*V*K*T_audio (T_audio > 0).
+// Output     either [B', V, K, S] (T_audio == 0) or B'*V*K*T_audio (T_audio > 0).
 std::vector<float> pipeline_tts_llm_forward_batched(PipelineTTS *       pt,
                                                     const int32_t *     input_ids,
                                                     MaskgitBatchedCtx * ctx,
